@@ -29,7 +29,10 @@ with mock.patch("requests.post", side_effect=_fake_post):
     server._user_conversations.clear()
 
     from fastapi.testclient import TestClient
-    client = TestClient(server.app)
+    # Do not depend on a real token cache in the user's home directory.
+    server._load_token = lambda: "x.eyJvaWQiOiJ1MSJ9.y"
+    # The proxy only answers requests addressed to localhost.
+    client = TestClient(server.app, base_url="http://localhost")
 
     sys_prompt = "You are Hermes Agent, an AI agent with tools. You can install MCP servers."
 

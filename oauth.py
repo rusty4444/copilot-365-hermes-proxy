@@ -60,9 +60,13 @@ def _code_challenge_from_verifier(verifier: str) -> str:
 
 # --- Token management ---
 def _save_token(data: Dict[str, Any]):
-    TOKEN_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    TOKEN_CACHE_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     data["expires_at"] = time.time() + int(data["expires_in"])
-    with open(TOKEN_CACHE_PATH, "w") as f:
+    # The cache holds a refresh token that reads the user's mail and chats,
+    # so keep it private to the owner (0600) whatever the umask is.
+    fd = os.open(TOKEN_CACHE_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as f:
         json.dump(data, f, indent=2)
     print(f"Token cached to {TOKEN_CACHE_PATH}")
 
