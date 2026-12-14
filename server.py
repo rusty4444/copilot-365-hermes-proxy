@@ -3,13 +3,16 @@ import time
 import os
 import base64
 import hashlib
+import threading
 import requests
 import uvicorn
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import Any, List, Optional, Union
 from dotenv import load_dotenv
+
+import oauth
 
 # Load .env from the same directory
 load_dotenv()
@@ -43,18 +46,24 @@ def _get_user_oid(access_token: str) -> str:
     return "default"
 
 
+_token_lock = threading.Lock()
+
+
 def _load_token():
-    """Load the cached OAuth2 token from disk."""
-    cred_path = os.path.expanduser("~/.hermes/credentials/copilot365_token.json")
+    """Return a valid access token, refreshing it with the cached refresh token
+    when it has expired (access tokens last about an hour)."""
     try:
-        with open(cred_path) as f:
-            data = json.load(f)
-        access_token = data.get("access_token", "")
-        if not access_token:
-            raise HTTPException(401, detail="No access token")
-        return access_token
+        with _token_lock:
+            data = oauth.get_cached_token()
     except Exception as e:
         raise HTTPException(500, detail=f"Token error: {e}") from e
+    access_token = (data or {}).get("access_token", "")
+    if not access_token:
+        raise HTTPException(
+            401,
+            detail="No valid access token; run: python oauth.py device-code",
+        )
+    return access_token
 
 
 def _create_conversation(access_token: str) -> dict:
@@ -88,7 +97,8 @@ def _extract_system_prompt(messages) -> str:
     parts = []
     for msg in messages:
         if getattr(msg, "role", None) in ("system", "developer"):
-            content = (getattr(msg, "content", "") or "").strip()
+            raw = msg.text() if hasattr(msg, "text") else getattr(msg, "content", "")
+            content = (raw or "").strip()
             if content:
                 parts.append(content)
     return "\n\n".join(parts)
@@ -208,7 +218,22 @@ def _build_openai_response(graph_data: dict, model: str) -> dict:
 
 class Message(BaseModel):
     role: str
-    content: str
+    # OpenAI clients may send a string, a list of content parts, or null
+    # (for example an assistant message that only carries tool calls).
+    content: Union[str, List[Any], None] = None
+
+    def text(self) -> str:
+        if isinstance(self.content, str):
+            return self.content
+        if isinstance(self.content, list):
+            parts = []
+            for part in self.content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    parts.append(str(part.get("text", "")))
+                elif isinstance(part, str):
+                    parts.append(part)
+            return "\n".join(parts)
+        return ""
 
 
 class ChatCompletionRequest(BaseModel):
@@ -218,6 +243,36 @@ class ChatCompletionRequest(BaseModel):
 
 
 app = FastAPI(title="Copilot365 Proxy")
+
+
+def _allowed_hosts() -> set:
+    """Host names a request may name. Anything else is refused, so a web page
+    that re-points its own domain at 127.0.0.1 (DNS rebinding) cannot read
+    Copilot answers built from the user's mail and chats."""
+    hosts = {"localhost", "127.0.0.1", "::1"}
+    bind = os.getenv("COPILOT_PROXY_HOST", "127.0.0.1").strip().lower()
+    if bind and bind not in ("0.0.0.0", "::"):
+        hosts.add(bind)
+    extra = os.getenv("COPILOT_PROXY_ALLOWED_HOSTS", "")
+    hosts.update(h.strip().lower() for h in extra.split(",") if h.strip())
+    return hosts
+
+
+def _host_name(header: str) -> str:
+    header = header.strip().lower()
+    if header.startswith("["):
+        return header[1:].split("]", 1)[0]
+    if header.count(":") == 1:
+        return header.rsplit(":", 1)[0]
+    return header
+
+
+@app.middleware("http")
+async def _check_host(request: Request, call_next):
+    allowed = _allowed_hosts()
+    if "*" not in allowed and _host_name(request.headers.get("host", "")) not in allowed:
+        return JSONResponse({"detail": "Host not allowed"}, status_code=403)
+    return await call_next(request)
 
 
 @app.get("/")
@@ -242,7 +297,9 @@ def list_models():
 
 
 @app.post("/v1/chat/completions")
-async def chat_completions(request: ChatCompletionRequest):
+def chat_completions(request: ChatCompletionRequest):
+    # A plain def runs in FastAPI's thread pool, so the blocking Graph calls
+    # (up to 60 s each) no longer stall every other request.
     access_token = _load_token()
 
     # Forward the host agent's system prompt so Copilot adopts the agent
@@ -253,7 +310,7 @@ async def chat_completions(request: ChatCompletionRequest):
     user_message = None
     for msg in reversed(request.messages):
         if msg.role == "user":
-            user_message = msg.content
+            user_message = msg.text()
             break
     if user_message is None:
         raise HTTPException(400, detail="No user message")

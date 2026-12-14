@@ -43,6 +43,7 @@ OpenAI-compatible JSON response
 | `COPILOT_MAX_TURNS` | `50` | Max turns per conversation before rotating (avoids context-window exhaustion) |
 | `USER_TIMEZONE` | `UTC` | Timezone hint sent to Copilot |
 | `COPILOT_FORWARD_SYSTEM_PROMPT` | `1` | Forward the agent's `system`/`developer` messages to Copilot so it adopts the host agent's persona (`0` to disable) |
+| `COPILOT_PROXY_ALLOWED_HOSTS` | _(empty)_ | Extra comma-separated host names the proxy answers to. By default only `localhost`, `127.0.0.1`, `::1` and the bind address are accepted, which stops other web pages reaching the proxy through DNS rebinding. Add your LAN name or address if you bind to `0.0.0.0`; `*` turns the check off |
 
 ## Agent Persona (System Prompt Forwarding)
 
@@ -186,5 +187,7 @@ This proxy works with any OpenAI-compatible client. See **[USAGE.md](./USAGE.md)
 
 - **Streaming**: Supported via fake SSE streaming — the full Graph response is delivered as a single content chunk. Required because most AI agents (Hermes, etc.) default to streaming mode.
 - **Conversation state**: Kept in memory — restarting the proxy starts a fresh conversation.
-- **Token cache**: Stored at `~/.hermes/credentials/copilot365_token.json` with auto-refresh.
+- **Token cache**: Stored at `~/.hermes/credentials/copilot365_token.json`, readable only by your user. The proxy refreshes the access token with the cached refresh token when it expires; if that fails, requests return `401` until you run `python oauth.py device-code` again.
+- **No API key**: The proxy has no authentication of its own, and anyone who can reach it can ask Copilot about your mail, chats and files. Keep it bound to `127.0.0.1` unless you put it behind something that does authenticate.
+- **Tests**: `python test_server.py` and `python -m pytest test_audit_fixes.py` (no network or credentials needed; `pytest` and `httpx` are test-only extras).
 - **Port**: Defaults to `8081`; configure via `COPILOT_PROXY_PORT` in `.env`.
